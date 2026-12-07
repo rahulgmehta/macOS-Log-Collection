@@ -1,119 +1,114 @@
-#!/bin/bash
+param(
+    [string]$GH_OWNER = "username",
+    [string]$GH_REPO = "logfolder",
+    [string]$GH_FOLDER = "windows-device-logs",
+    [string]$GH_TOKEN = "github_pat_PASTE_YOUR_TOKEN_HERE",
+    [string]$LOG_PATHS = "C:\Hexnode\Hexnode Agent\Logs,C:\hexnodeinstaller,C:\Hexnode\Hexnode Updater\Logs"
+)
 
-# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
-# macOS Log Collection & GitHub Upload Script (with Unified Logs)
-# Target Repo: https://github.com/username/logfolder
-# # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
+# Force TLS 1.2 (required for GitHub API on Windows 10/11)
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-## Configuration
-GH_OWNER="${1:-username}"
-GH_REPO="${2:-logfolder}"
-GH_FOLDER="${3:-device-logs}"
-GH_TOKEN="${4:-github_pat_PASTE_YOUR_TOKEN_HERE}"
-LOG_PATHS="${5:-/var/log/install.log /var/log/system.log /Library/Logs/Hexnode}"
-
-## 1. Basic Validation
-if [[ "$GH_TOKEN" == "github_pat_PASTE_YOUR_TOKEN_HERE" || -z "$GH_TOKEN" ]]; then
-    echo "Error: Valid GitHub token not configured."
+# 1. Validate Token
+if ([string]::IsNullOrWhiteSpace($GH_TOKEN) -or $GH_TOKEN -eq "github_pat_PASTE_YOUR_TOKEN_HERE") {
+    Write-Error "Error: Valid GitHub token not configured."
     exit 1
-fi
-
-## 2. System & Device Identifiers
-serialNumber=$(system_profiler SPHardwareDataType | awk '/Serial Number/{print $NF}')
-currentUser=$(stat -f%Su /dev/console)
-hostName=$(scutil --get LocalHostName)
-timeStamp=$(date '+%Y-%m-%d_%H-%M-%S')
-
-[[ -z "$serialNumber" ]] && serialNumber="NOSERIAL"
-
-## 3. Export macOS Unified Logs to Temporary Files
-unified12hLog="/private/tmp/unified_last12h_${timeStamp}.log"
-mdm2hLog="/private/tmp/mdm_client_last2h_${timeStamp}.log"
-
-# Command 1: Last 12 hours compact unified logs
-/usr/bin/log show --last 12h --info --style compact > "$unified12hLog" 2>&1
-
-# Command 2: Last 2 hours MDM / ManagedClient / cloudconfigurationd logs
-# Note: Hexnode runs scripts as root, so sudo is not required (and OT is corrected to OR)
-/usr/bin/log show --last 2h --info --predicate 'process == "mdmclient" OR subsystem == "com.apple.ManagedClient" OR process == "cloudconfigurationd"' > "$mdm2hLog" 2>&1
-
-## 4. Gather Existing Static Log Paths + Generated Unified Logs
-validPaths=()
-[[ -s "$unified12hLog" ]] && validPaths+=("$unified12hLog")
-[[ -s "$mdm2hLog" ]] && validPaths+=("$mdm2hLog")
-
-for path in $LOG_PATHS; do
-    if [[ -e "$path" ]]; then
-        validPaths+=("$path")
-    fi
-done
-
-if [[ ${#validPaths[@]} -eq 0 ]]; then
-    echo "Error: No log files found to archive."
-    rm -f "$unified12hLog" "$mdm2hLog"
-    exit 1
-fi
-
-## 5. Compress All Logs (-9 for maximum text compression)
-zipFileName="${hostName}_${serialNumber}_${currentUser}_${timeStamp}.zip"
-zipFilePath="/private/tmp/${zipFileName}"
-payloadFilePath="/private/tmp/gh_payload_${timeStamp}.json"
-responseFilePath="/private/tmp/gh_response_${timeStamp}.json"
-
-zip -9 -r -q "$zipFilePath" "${validPaths[@]}" 2>/dev/null
-
-# Clean up exported unified log temp files immediately after zipping
-rm -f "$unified12hLog" "$mdm2hLog"
-
-if [[ ! -f "$zipFilePath" ]]; then
-    echo "Error: Failed to create log archive."
-    exit 1
-fi
-
-## 6. Check Archive Size (GitHub Contents API rejects >100 MB Base64 / ~70 MB zip)
-zipSizeBytes=$(stat -f%z "$zipFilePath")
-if [[ "$zipSizeBytes" -gt 70000000 ]]; then
-    echo "Error: Zipped log size ($zipSizeBytes bytes) exceeds GitHub API limit. Reduce --last 12h window."
-    rm -f "$zipFilePath"
-    exit 1
-fi
-
-## 7. Encode Zip to Base64 & Build JSON Payload File
-encodedContent=$(base64 -i "$zipFilePath" | tr -d '\n')
-
-cat <<EOF > "$payloadFilePath"
-{
-  "message": "macOS log upload: ${hostName} (${serialNumber}) at ${timeStamp}",
-  "content": "${encodedContent}"
 }
-EOF
 
-## 8. Determine GitHub Repository Path & Upload
-if [[ -n "$GH_FOLDER" ]]; then
-    repoPath="${GH_FOLDER}/${zipFileName}"
-else
-    repoPath="${zipFileName}"
-fi
+# 2. Gather Windows Device Identifiers
+$hostName = $env:COMPUTERNAME
+$timeStamp = Get-Date -Format "yyyy-MM-dd_HH-mm-ss"
 
-httpStatus=$(curl -s -o "$responseFilePath" -w "%{http_code}" \
-  -X PUT \
-  -H "Accept: application/vnd.github+json" \
-  -H "Authorization: Bearer ${GH_TOKEN}" \
-  -H "X-GitHub-Api-Version: 2022-11-28" \
-  "https://api.github.com/repos/${GH_OWNER}/${GH_REPO}/contents/${repoPath}" \
-  -d @"$payloadFilePath")
+$serialNumber = (Get-CimInstance -ClassName Win32_BIOS -ErrorAction SilentlyContinue).SerialNumber
+if ([string]::IsNullOrWhiteSpace($serialNumber)) { $serialNumber = "NOSERIAL" }
+$serialNumber = ($serialNumber -replace '[^a-zA-Z0-9\-]', '')
 
-## 9. Cleanup Temporary Files
-rm -f "$zipFilePath" "$payloadFilePath"
+# Get active logged-in console user (works even when Hexnode runs as SYSTEM)
+$loggedInUser = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
+if ([string]::IsNullOrWhiteSpace($loggedInUser)) {
+    $currentUser = "SYSTEM"
+} else {
+    $currentUser = $loggedInUser.Split('\')[-1]
+}
 
-## 10. Verify Upload Result
-if [[ "$httpStatus" -eq 201 || "$httpStatus" -eq 200 ]]; then
-    echo "Success: Logs uploaded to ${GH_OWNER}/${GH_REPO}/${repoPath}"
-    rm -f "$responseFilePath"
-    exit 0
-else
-    echo "Error: GitHub upload failed with HTTP status ${httpStatus}"
-    cat "$responseFilePath"
-    rm -f "$responseFilePath"
+# 3. Create Temporary Staging Directory
+$stagingDir = Join-Path $env:TEMP "LogCollect_$timeStamp"
+New-Item -Path $stagingDir -ItemType Directory -Force | Out-Null
+
+# Copy Configured Log Files/Folders (skips any path that does not exist)
+$pathsArray = $LOG_PATHS -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" }
+foreach ($path in $pathsArray) {
+    if (Test-Path -Path $path) {
+        $folderName = Split-Path -Path $path -Leaf
+        $destPath = Join-Path $stagingDir $folderName
+        Copy-Item -Path $path -Destination $destPath -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Collect Windows MDM Diagnostics Report (DeviceProvisioning & Autopilot)
+$mdmDiagDir = Join-Path $stagingDir "MDMDiagnostics"
+New-Item -Path $mdmDiagDir -ItemType Directory -Force | Out-Null
+$cabFile = Join-Path $mdmDiagDir "MDMDiagReport.cab"
+Start-Process -FilePath "MdmDiagnosticsTool.exe" -ArgumentList "-area DeviceProvisioning -cab `"$cabFile`"" -Wait -NoNewWindow -ErrorAction SilentlyContinue
+
+# Export Last 500 System & Application Event Log Entries
+$eventLogDir = Join-Path $stagingDir "EventLogs"
+New-Item -Path $eventLogDir -ItemType Directory -Force | Out-Null
+Get-EventLog -LogName System -Newest 500 -ErrorAction SilentlyContinue | Export-Csv -Path (Join-Path $eventLogDir "SystemEvents.csv") -NoTypeInformation
+Get-EventLog -LogName Application -Newest 500 -ErrorAction SilentlyContinue | Export-Csv -Path (Join-Path $eventLogDir "ApplicationEvents.csv") -NoTypeInformation
+
+# 4. Compress Staging Directory into Zip
+$zipFileName = "${hostName}_${serialNumber}_${currentUser}_${timeStamp}.zip"
+$zipFilePath = Join-Path $env:TEMP $zipFileName
+
+Compress-Archive -Path "$stagingDir\*" -DestinationPath $zipFilePath -Force
+
+if (-not (Test-Path -Path $zipFilePath)) {
+    Write-Error "Error: Failed to create zip archive."
+    Remove-Item -Path $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
     exit 1
-fi
+}
+
+# 5. Encode Zip to Base64 & Build JSON Payload
+$fileBytes = [System.IO.File]::ReadAllBytes($zipFilePath)
+$encodedContent = [System.Convert]::ToBase64String($fileBytes)
+
+$payloadObject = @{
+    message = "Windows log upload: $hostName ($serialNumber) at $timeStamp"
+    content = $encodedContent
+}
+$jsonPayload = $payloadObject | ConvertTo-Json -Compress
+
+# 6. Determine GitHub Repository Path & Upload
+if ([string]::IsNullOrWhiteSpace($GH_FOLDER)) {
+    $repoPath = $zipFileName
+} else {
+    $repoPath = "$GH_FOLDER/$zipFileName"
+}
+
+$apiUrl = "https://api.github.com/repos/$GH_OWNER/$GH_REPO/contents/$repoPath"
+$headers = @{
+    "Accept"               = "application/vnd.github+json"
+    "Authorization"        = "Bearer $GH_TOKEN"
+    "X-GitHub-Api-Version" = "2022-11-28"
+}
+
+try {
+    $response = Invoke-RestMethod -Uri $apiUrl -Method Put -Headers $headers -Body $jsonPayload -ContentType "application/json; charset=utf-8" -ErrorAction Stop
+    Write-Output "Success: Logs uploaded to $GH_OWNER/$GH_REPO/$repoPath"
+    $exitCode = 0
+}
+catch {
+    Write-Error "Error: GitHub upload failed. $($_.Exception.Message)"
+    if ($_.ErrorDetails.Message) {
+        Write-Error $_.ErrorDetails.Message
+    }
+    $exitCode = 1
+}
+finally {
+    # 7. Cleanup Temporary Staging & Zip Files
+    Remove-Item -Path $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path $zipFilePath -Force -ErrorAction SilentlyContinue
+}
+
+exit $exitCode
